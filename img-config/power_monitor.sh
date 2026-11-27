@@ -4,7 +4,8 @@
 set -euo pipefail
 
 # ===== Configuration =====
-DEBUG="${DEBUG:-true}"                 # Testing default: no destructive shutdown
+DEBUG="${DEBUG:-false}"
+SAFE_TEST_MODE="${SAFE_TEST_MODE:-true}"
 ENABLE_SHUTDOWN="${ENABLE_SHUTDOWN:-false}"
 CHIP="${CHIP:-gpiochip1}"
 LINE_SUPERCAP="${LINE_SUPERCAP:-21}"
@@ -35,8 +36,8 @@ need_cmd gpioinfo; need_cmd gpioget; need_cmd gpioset; need_cmd gpiomon; need_cm
 [ "$(id -u)" -eq 0 ] || die "This script must be run as root"
 
 log "Detected libgpiod: $(gpioinfo --version 2>&1 | head -n1)"
-if [ "$DEBUG" = "true" ] || [ "$ENABLE_SHUTDOWN" != "true" ]; then
-  log "SAFE TEST MODE: shutdown is disabled (set ENABLE_SHUTDOWN=true only after validation)"
+if [ "$SAFE_TEST_MODE" = "true" ] || [ "$ENABLE_SHUTDOWN" != "true" ]; then
+  log "SAFE TEST MODE: shutdown is disabled (set SAFE_TEST_MODE=false and ENABLE_SHUTDOWN=true only after validation)"
 fi
 
 USE_V2=false
@@ -62,9 +63,7 @@ cleanup() {
 trap cleanup EXIT
 
 enable_supercap() {
-  if [ "$DEBUG" = "true" ]; then
-    log "[DEBUG] would enable supercap GPIO ${LINE_SUPERCAP}=1"
-  elif $USE_V2; then
+  if $USE_V2; then
     gpioset -c "$CHIP" --daemonize "${LINE_SUPERCAP}=1"
     sleep 0.2
     SUPERCAP_PID="$(pgrep -n -x gpioset || true)"
@@ -77,10 +76,7 @@ enable_supercap() {
 
 read_states() {
   local out pl pg
-  if [ "$DEBUG" = "true" ]; then
-    if $USE_V2; then out="\"${LINE_PWRLOSS}\"=inactive \"${LINE_PWRGOOD}\"=active"
-    else out="0 1"; fi
-  elif $USE_V2; then
+  if $USE_V2; then
     out="$(gpioget -c "$CHIP" "$LINE_PWRLOSS" "$LINE_PWRGOOD" 2>&1)" || true
   else
     out="$(gpioget "$CHIP" "$LINE_PWRLOSS" "$LINE_PWRGOOD" 2>&1)" || true
@@ -156,11 +152,11 @@ verify_loss() {
 }
 
 handle_power_cut() {
-  if [ "$ENABLE_SHUTDOWN" = "true" ] && [ "$DEBUG" != "true" ]; then
+  if [ "$SAFE_TEST_MODE" != "true" ] && [ "$ENABLE_SHUTDOWN" = "true" ] && [ "$DEBUG" != "true" ]; then
     log "Power loss verified. Initiating safe shutdown"
     systemctl poweroff
   else
-    log "POWER LOSS VERIFIED: shutdown suppressed by safe test mode (ENABLE_SHUTDOWN=false)"
+    log "POWER LOSS VERIFIED: shutdown suppressed by safe test mode"
   fi
 }
 
@@ -172,17 +168,18 @@ log "Initial states — PWRLOSS(${LINE_PWRLOSS})=${pl}, PWRGOOD(${LINE_PWRGOOD})
 if [ "$pl" = "0" ] && { ! $PG_OK || [ "$pg" = "1" ]; }; then
   log "Pins in stable state. Boot grace period: ${BOOT_GRACE_SECONDS}s"
 else
-  log "Unexpected initial state; PWRLOSS/PWRGOOD candidate ignored until stable"
+  log "Unexpected initial state; ignoring abnormal PWRLOSS/PWRGOOD lines for this run"
   [ "$pl" = "0" ] || PL_OK=false
   if $PG_OK && [ "$pg" != "1" ]; then PG_OK=false; fi
+  $PL_OK || $PG_OK || die "No valid power-loss line remains; safe shutdown disabled"
 fi
 
 sleep "$BOOT_GRACE_SECONDS"
-if [ "$pl" = "0" ] && [ "$PL_OK" != "true" ]; then PL_OK=true; fi
 log "Boot grace complete; monitoring for verified power loss"
 
 backoff=0
 last_glitch=-1000
+safe_mode_latched=false
 while true; do
   read -r pl pg < <(read_states)
   if ! is_loss "$pl" "$pg"; then
@@ -193,7 +190,12 @@ while true; do
 
   if verify_loss; then
     handle_power_cut
-    [ "$ENABLE_SHUTDOWN" = "true" ] && [ "$DEBUG" != "true" ] && break
+    if [ "$SAFE_TEST_MODE" = "true" ] || [ "$ENABLE_SHUTDOWN" != "true" ]; then
+      safe_mode_latched=true
+      log "SAFE TEST: latched monitoring disabled; no further shutdown attempts"
+      while true; do sleep 3600; done
+    fi
+    break
   fi
 
   [ $((SECONDS-last_glitch)) -gt 60 ] && backoff=0
