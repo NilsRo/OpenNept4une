@@ -42,7 +42,7 @@ for line in "$LINE_SUPERCAP" "$LINE_PWRLOSS" "$LINE_PWRGOOD"; do
 done
 
 log "Detected libgpiod: $(gpioinfo --version 2>&1 | head -n1)"
-log "Configuration: chip=$CHIP supercap=$LINE_SUPERCAP PWRLOSS=$LINE_PWRLOSS(rising) PWRGOOD=$LINE_PWRGOOD(falling) WATCH_PWRGOOD=$WATCH_PWRGOOD DEBUG=$DEBUG samples=$VERIFY_SAMPLES interval=${VERIFY_INTERVAL_MS}ms debounce=${DEBOUNCE:-disabled}"
+log "Configuration: chip=$CHIP supercap=$LINE_SUPERCAP PWRLOSS=$LINE_PWRLOSS(rising) PWRGOOD=$LINE_PWRGOOD(falling) WATCH_PWRGOOD=$WATCH_PWRGOOD DEBUG=$DEBUG samples=$VERIFY_SAMPLES interval=${VERIFY_INTERVAL_MS}ms debounce=${DEBOUNCE:-disabled} glitch_backoff_max=${GLITCH_BACKOFF_MAX}s"
 $DEBUG && log "===== DEBUG MODE (no destructive ops) ====="
 
 # Detect v2 tool syntax
@@ -160,36 +160,64 @@ read_states() {
 # ===== Monitors (per-line, correct polarity) =====
 start_monitors() {
   MON_PIDS=()
+  local pid_pl="" pid_pg="" description=""
+
+  # Never arm a line that was invalid at startup (or is configured not to be watched).
+  if ! $PL_OK && ! $PG_OK; then
+    log "No valid power-loss lines are enabled; not starting GPIO monitors."
+    return 1
+  fi
+
   if $DEBUG; then
-    log "[DEBUG] would start: gpiomon PWRLOSS(rising)$($PG_OK && echo ', PWRGOOD(falling)') on $CHIP"
-    return
+    $PL_OK && description="PWRLOSS(rising)"
+    $PG_OK && { [ -n "$description" ] && description+=", "; description+="PWRGOOD(falling)"; }
+    log "[DEBUG] would start: gpiomon $description on $CHIP"
+    return 0
   fi
 
   if $USE_V2; then
     # v2: separate invocations for different edge directions
-    gpiomon -c "$CHIP" --edges=rising -n 1 "${DEBOUNCE_ARGS[@]}" "$LINE_PWRLOSS" &
-    local pid1=$!
-    MON_PIDS+=("$pid1")
-
-    local pid2=""
+    if $PL_OK; then
+      gpiomon -c "$CHIP" --edges=rising -n 1 "${DEBOUNCE_ARGS[@]}" "$LINE_PWRLOSS" &
+      pid_pl=$!
+      MON_PIDS+=("$pid_pl")
+    fi
     if $PG_OK; then
       gpiomon -c "$CHIP" --edges=falling -n 1 "${DEBOUNCE_ARGS[@]}" "$LINE_PWRGOOD" &
-      pid2=$!
-      MON_PIDS+=("$pid2")
+      pid_pg=$!
+      MON_PIDS+=("$pid_pg")
     fi
 
     # Verify monitors started
     sleep 0.1
-    if ! kill -0 "$pid1" 2>/dev/null || { [ -n "$pid2" ] && ! kill -0 "$pid2" 2>/dev/null; }; then
+    if { [ -n "$pid_pl" ] && ! kill -0 "$pid_pl" 2>/dev/null; } || { [ -n "$pid_pg" ] && ! kill -0 "$pid_pg" 2>/dev/null; }; then
       log_gpioinfo
-      die "Failed to start v2 monitors (PWRLOSS pid=$pid1, PWRGOOD pid=${pid2:-disabled}); check prior gpiomon errors and GPIO line ownership"
+      die "Failed to start v2 monitors (PWRLOSS pid=${pid_pl:-disabled}, PWRGOOD pid=${pid_pg:-disabled}); check prior gpiomon errors and GPIO line ownership"
     fi
 
-    log "Monitors started: chip=$CHIP PWRLOSS(${LINE_PWRLOSS} rising pid=$pid1)$([ -n "$pid2" ] && echo " PWRGOOD(${LINE_PWRGOOD} falling pid=$pid2)") debounce=${DEBOUNCE_ARGS[*]:-disabled}"
+    [ -n "$pid_pl" ] && description="PWRLOSS(${LINE_PWRLOSS} rising pid=$pid_pl)"
+    if [ -n "$pid_pg" ]; then
+      [ -n "$description" ] && description+=" "
+      description+="PWRGOOD(${LINE_PWRGOOD} falling pid=$pid_pg)"
+    fi
+    log "Monitors started: chip=$CHIP $description debounce=${DEBOUNCE_ARGS[*]:-disabled}"
   else
-    gpiomon --num-events=1 --rising-edge "$CHIP" "$LINE_PWRLOSS" & MON_PIDS+=("$!")
-    if $PG_OK; then gpiomon --num-events=1 --falling-edge "$CHIP" "$LINE_PWRGOOD" & MON_PIDS+=("$!"); fi
-    log "Monitors started: chip=$CHIP PWRLOSS(${LINE_PWRLOSS} rising)$($PG_OK && echo " and PWRGOOD(${LINE_PWRGOOD} falling)"), PIDs: ${MON_PIDS[*]}"
+    if $PL_OK; then
+      gpiomon --num-events=1 --rising-edge "$CHIP" "$LINE_PWRLOSS" &
+      pid_pl=$!
+      MON_PIDS+=("$pid_pl")
+    fi
+    if $PG_OK; then
+      gpiomon --num-events=1 --falling-edge "$CHIP" "$LINE_PWRGOOD" &
+      pid_pg=$!
+      MON_PIDS+=("$pid_pg")
+    fi
+    $PL_OK && description="PWRLOSS(${LINE_PWRLOSS} rising)"
+    if $PG_OK; then
+      [ -n "$description" ] && description+=" and "
+      description+="PWRGOOD(${LINE_PWRGOOD} falling)"
+    fi
+    log "Monitors started: chip=$CHIP $description, PIDs: ${MON_PIDS[*]}"
   fi
 }
 
@@ -291,6 +319,11 @@ last_glitch=-1000
 while true; do
   # An edge between verification and re-arming would be missed; check the level instead
   read -r pl pg < <(read_states)
+  if ! $PL_OK && ! $PG_OK; then
+    log "No valid power-loss lines are enabled; monitor startup is disabled. Rechecking in 60s."
+    sleep 60
+    continue
+  fi
   if ! is_loss "$pl" "$pg"; then
     start_monitors
     event_status=0
