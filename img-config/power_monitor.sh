@@ -32,8 +32,17 @@ PY
 # ===== Pre-flight =====
 need_cmd gpioinfo; need_cmd gpioget; need_cmd gpioset; need_cmd gpiomon; need_cmd systemctl
 [ "$(id -u)" -eq 0 ] || die "This script must be run as root"
+[[ "$DEBUG" == true || "$DEBUG" == false ]] || die "DEBUG must be true or false (got '$DEBUG')"
+[[ "$WATCH_PWRGOOD" == true || "$WATCH_PWRGOOD" == false ]] || die "WATCH_PWRGOOD must be true or false (got '$WATCH_PWRGOOD')"
+[[ "$VERIFY_SAMPLES" =~ ^[1-9][0-9]*$ ]] || die "VERIFY_SAMPLES must be a positive integer (got '$VERIFY_SAMPLES')"
+[[ "$VERIFY_INTERVAL_MS" =~ ^[0-9]+$ ]] || die "VERIFY_INTERVAL_MS must be a non-negative integer (got '$VERIFY_INTERVAL_MS')"
+[[ "$GLITCH_BACKOFF_MAX" =~ ^[1-9][0-9]*$ ]] || die "GLITCH_BACKOFF_MAX must be a positive integer (got '$GLITCH_BACKOFF_MAX')"
+for line in "$LINE_SUPERCAP" "$LINE_PWRLOSS" "$LINE_PWRGOOD"; do
+  [[ "$line" =~ ^[0-9]+$ ]] || die "GPIO line offsets must be non-negative integers (got '$line')"
+done
 
 log "Detected libgpiod: $(gpioinfo --version 2>&1 | head -n1)"
+log "Configuration: chip=$CHIP supercap=$LINE_SUPERCAP PWRLOSS=$LINE_PWRLOSS(rising) PWRGOOD=$LINE_PWRGOOD(falling) WATCH_PWRGOOD=$WATCH_PWRGOOD DEBUG=$DEBUG samples=$VERIFY_SAMPLES interval=${VERIFY_INTERVAL_MS}ms debounce=${DEBOUNCE:-disabled}"
 $DEBUG && log "===== DEBUG MODE (no destructive ops) ====="
 
 # Detect v2 tool syntax
@@ -48,7 +57,24 @@ fi
 DEBOUNCE_ARGS=()
 if $USE_V2 && [ -n "$DEBOUNCE" ] && gpiomon --help 2>&1 | grep -q -- '--debounce-period'; then
   DEBOUNCE_ARGS=(--debounce-period "$DEBOUNCE")
+  log "gpiomon debounce enabled: $DEBOUNCE"
+elif [ -n "$DEBOUNCE" ]; then
+  log "gpiomon debounce unavailable for this libgpiod/tool version; relying on sample verification"
 fi
+
+# Log GPIO line ownership, direction, consumer, and active state for wiring/debugging.
+log_gpioinfo() {
+  local info line
+  if $USE_V2; then info="$(gpioinfo -c "$CHIP" 2>&1)" || true
+  else info="$(gpioinfo "$CHIP" 2>&1)" || true; fi
+  for line in "$LINE_SUPERCAP" "$LINE_PWRLOSS" "$LINE_PWRGOOD"; do
+    local detail
+    detail="$(printf '%s\n' "$info" | grep -E "line[[:space:]]+$line:" || true)"
+    if [ -n "$detail" ]; then log "GPIO diagnostic: $detail"
+    else log "WARNING: gpioinfo has no entry matching line $line on $CHIP; raw output: $info"; fi
+  done
+}
+log_gpioinfo
 
 # Track background processes for cleanup
 MON_PIDS=()
@@ -56,7 +82,7 @@ SUPERCAP_PID=""
 
 cleanup() {
   # Kill monitors on exit
-  for p in "${MON_PIDS[@]:-}"; do 
+  for p in "${MON_PIDS[@]:-}"; do
     kill "$p" >/dev/null 2>&1 || true
   done
   # Kill supercap holder if it exists
@@ -72,16 +98,16 @@ enable_supercap() {
     log "[DEBUG] gpioset ${CHIP} ${LINE_SUPERCAP}=1 (no-op)"
     return
   fi
-  
+
   if $USE_V2; then
     # v2: daemonize mode keeps the line held
     gpioset -c "$CHIP" --daemonize "${LINE_SUPERCAP}=1"
     sleep 0.2  # Give daemon time to fork
     # Try to find PID (best-effort for cleanup)
     SUPERCAP_PID="$(pgrep -n -x gpioset || true)"
-    log "Super-capacitor charging enabled (GPIO ${LINE_SUPERCAP} HIGH) [v2 daemonized]"
+    log "Super-capacitor charging enabled (GPIO ${LINE_SUPERCAP} HIGH) [v2 daemonized, pid=${SUPERCAP_PID:-unknown}]"
   else
-    # v1: Run gpioset in background to HOLD the line (like your working script)
+    # v1: Run gpioset in background to HOLD the line
     gpioset "$CHIP" "${LINE_SUPERCAP}=1" &
     SUPERCAP_PID=$!
     log "Super-capacitor charging enabled (GPIO ${LINE_SUPERCAP} HIGH) [v1, pid=${SUPERCAP_PID}]"
@@ -90,36 +116,40 @@ enable_supercap() {
 
 # ===== Read states =====
 read_states() {
-  local out
+  local out rc pl pg
   if $DEBUG; then
     if $USE_V2; then out="\"${LINE_PWRLOSS}\"=inactive \"${LINE_PWRGOOD}\"=active"
     else out="0 1"; fi
   else
-    # A failed read must not abort the script (set -e) or yield an empty result
-    if $USE_V2; then out="$(gpioget -c "$CHIP" "$LINE_PWRLOSS" "$LINE_PWRGOOD" 2>&1)" || true
-    else out="$(gpioget "$CHIP" "$LINE_PWRLOSS" "$LINE_PWRGOOD" 2>&1)" || true; fi
+    # Retain and report command failures instead of silently turning them into a pin state.
+    if $USE_V2; then
+      if out="$(gpioget -c "$CHIP" "$LINE_PWRLOSS" "$LINE_PWRGOOD" 2>&1)"; then rc=0; else rc=$?; fi
+    else
+      if out="$(gpioget "$CHIP" "$LINE_PWRLOSS" "$LINE_PWRGOOD" 2>&1)"; then rc=0; else rc=$?; fi
+    fi
+    if [ "$rc" -ne 0 ]; then log "WARNING: gpioget failed (exit=$rc, chip=$CHIP, lines=$LINE_PWRLOSS,$LINE_PWRGOOD): $out"; fi
   fi
 
-  local pl pg
   if $USE_V2; then
     # Handle both "LINE"=state and chip LINE=state formats
     if echo "$out" | grep -Eq "(\"${LINE_PWRLOSS}\"|${CHIP}[[:space:]]+${LINE_PWRLOSS})=active"; then pl=1
     elif echo "$out" | grep -Eq "(\"${LINE_PWRLOSS}\"|${CHIP}[[:space:]]+${LINE_PWRLOSS})=inactive"; then pl=0
-    else 
-      log "WARNING: Could not parse PWRLOSS from: $out"
+    else
+      log "WARNING: Could not parse PWRLOSS line $LINE_PWRLOSS from gpioget output: $out"
       pl=2
     fi
-    
+
     if echo "$out" | grep -Eq "(\"${LINE_PWRGOOD}\"|${CHIP}[[:space:]]+${LINE_PWRGOOD})=active"; then pg=1
     elif echo "$out" | grep -Eq "(\"${LINE_PWRGOOD}\"|${CHIP}[[:space:]]+${LINE_PWRGOOD})=inactive"; then pg=0
-    else 
-      log "WARNING: Could not parse PWRGOOD from: $out"
+    else
+      log "WARNING: Could not parse PWRGOOD line $LINE_PWRGOOD from gpioget output: $out"
       pg=2
     fi
   else
+    pl=""; pg=""
     read -r pl pg <<<"$out" || true
     if ! [[ "$pl" =~ ^[01]$ && "$pg" =~ ^[01]$ ]]; then
-      log "WARNING: Could not parse pin states from: $out"
+      log "WARNING: Could not parse GPIO states for lines $LINE_PWRLOSS,$LINE_PWRGOOD from gpioget output: $out"
       pl=2; pg=2
     fi
   fi
@@ -131,7 +161,7 @@ read_states() {
 start_monitors() {
   MON_PIDS=()
   if $DEBUG; then
-    log "[DEBUG] would start: gpiomon PWRLOSS(rising)$($PG_OK && echo ', PWRGOOD(falling)')"
+    log "[DEBUG] would start: gpiomon PWRLOSS(rising)$($PG_OK && echo ', PWRGOOD(falling)') on $CHIP"
     return
   fi
 
@@ -151,35 +181,44 @@ start_monitors() {
     # Verify monitors started
     sleep 0.1
     if ! kill -0 "$pid1" 2>/dev/null || { [ -n "$pid2" ] && ! kill -0 "$pid2" 2>/dev/null; }; then
-      die "Failed to start v2 monitors"
+      log_gpioinfo
+      die "Failed to start v2 monitors (PWRLOSS pid=$pid1, PWRGOOD pid=${pid2:-disabled}); check prior gpiomon errors and GPIO line ownership"
     fi
 
-    log "Monitors started: PWRLOSS(${LINE_PWRLOSS}↑ pid=$pid1)$([ -n "$pid2" ] && echo " PWRGOOD(${LINE_PWRGOOD}↓ pid=$pid2)")"
+    log "Monitors started: chip=$CHIP PWRLOSS(${LINE_PWRLOSS} rising pid=$pid1)$([ -n "$pid2" ] && echo " PWRGOOD(${LINE_PWRGOOD} falling pid=$pid2)") debounce=${DEBOUNCE_ARGS[*]:-disabled}"
   else
-    # v1: classic syntax (like your working script)
     gpiomon --num-events=1 --rising-edge "$CHIP" "$LINE_PWRLOSS" & MON_PIDS+=("$!")
-    if $PG_OK; then
-      gpiomon --num-events=1 --falling-edge "$CHIP" "$LINE_PWRGOOD" & MON_PIDS+=("$!")
-    fi
-    log "Monitors started: PWRLOSS(${LINE_PWRLOSS}↑)$($PG_OK && echo " and PWRGOOD(${LINE_PWRGOOD}↓)"), PIDs: ${MON_PIDS[*]}"
+    if $PG_OK; then gpiomon --num-events=1 --falling-edge "$CHIP" "$LINE_PWRGOOD" & MON_PIDS+=("$!"); fi
+    log "Monitors started: chip=$CHIP PWRLOSS(${LINE_PWRLOSS} rising)$($PG_OK && echo " and PWRGOOD(${LINE_PWRGOOD} falling)"), PIDs: ${MON_PIDS[*]}"
   fi
 }
 
 wait_any_event() {
   if $DEBUG; then
-    log "[DEBUG] simulate waiting 30s"; sleep 30; return 0
+    log "[DEBUG] simulate waiting 30s"
+    sleep 30
+    return 0
   fi
-  
-  # Wait for ANY monitor to finish
+
+  # Bash 4.3+ returns when any one-shot monitor exits. Older Bash waits for all;
+  # use a polling loop so an edge on either pin is handled promptly.
   if [ "${BASH_VERSINFO[0]}" -ge 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 3 ]; }; then
     wait -n "${MON_PIDS[@]}"
   else
-    wait
+    while :; do
+      local p
+      for p in "${MON_PIDS[@]}"; do
+        if ! kill -0 "$p" 2>/dev/null; then
+          wait "$p"
+          return $?
+        fi
+      done
+      sleep 0.05
+    done
   fi
 }
 
-# The monitor that did not fire still holds its line, and gpioget on it fails with
-# "Device or resource busy". Stop and reap both before sampling the pins.
+# The monitor that did not fire still holds its line, so stop and reap monitors before sampling.
 stop_monitors() {
   local p
   for p in "${MON_PIDS[@]:-}"; do
@@ -200,19 +239,18 @@ is_loss() { { $PL_OK && [ "$1" = "1" ]; } || { $PG_OK && [ "$2" = "0" ]; }; }
 # ===== Verify event (simple debounce/confirm) =====
 verify_loss() {
   local ok=0 cnt=0
-  log "Verifying power loss condition..."
-  
+  log "Verifying power loss condition (PWRLOSS=$PL_OK, PWRGOOD=$PG_OK, samples=$VERIFY_SAMPLES, interval=${VERIFY_INTERVAL_MS}ms)..."
+
   while [ "$cnt" -lt "$VERIFY_SAMPLES" ]; do
+    local pl pg
     read -r pl pg < <(read_states)
-    # Loss if PWRLOSS==1 or PWRGOOD==0
-    if is_loss "$pl" "$pg"; then
-      ok=$((ok+1))
-    fi
+    if is_loss "$pl" "$pg"; then ok=$((ok+1)); fi
+    $DEBUG && log "[DEBUG] Verification sample $((cnt+1))/$VERIFY_SAMPLES: PWRLOSS=$pl PWRGOOD=$pg loss=$(is_loss "$pl" "$pg" && echo yes || echo no)"
     cnt=$((cnt+1))
     [ "$cnt" -lt "$VERIFY_SAMPLES" ] && ms_sleep "$VERIFY_INTERVAL_MS"
   done
-  
-  log "Verification: ${ok}/${VERIFY_SAMPLES} samples confirmed loss"
+
+  log "Verification: ${ok}/${VERIFY_SAMPLES} samples confirmed loss (required=$(( (VERIFY_SAMPLES+1)/2 )))"
   # Require majority true
   [ "$ok" -ge $(( (VERIFY_SAMPLES+1)/2 )) ]
 }
@@ -235,21 +273,19 @@ enable_supercap
 sleep 0.5
 
 read -r pl pg < <(read_states)
-log "Initial states — PowerLoss(${LINE_PWRLOSS})=${pl}, PowerGood(${LINE_PWRGOOD})=${pg}"
+log "Initial states — chip=$CHIP PWRLOSS(line $LINE_PWRLOSS)=$pl, PWRGOOD(line $LINE_PWRGOOD)=$pg"
 
 $PG_OK || log "PWRGOOD(${LINE_PWRGOOD}) not watched (WATCH_PWRGOOD=false); using PWRLOSS(${LINE_PWRLOSS}) only."
 
 if [ "$pl" = "0" ] && { ! $PG_OK || [ "$pg" = "1" ]; }; then
   log "Pins in expected stable state. Starting monitors."
 else
-  log "WARNING: Unexpected initial state (PWRLOSS=${pl}, PWRGOOD=${pg}). Continuing anyway."
-  [ "$pl" = "0" ] || { PL_OK=false; log "WARNING: Ignoring PWRLOSS(${LINE_PWRLOSS}) for power-loss detection."; }
-  if $PG_OK && [ "$pg" != "1" ]; then PG_OK=false; log "WARNING: Ignoring PWRGOOD(${LINE_PWRGOOD}) for power-loss detection."; fi
+  log "WARNING: Unexpected initial state (PWRLOSS=${pl}, PWRGOOD=${pg}); checking GPIO configuration and disabling only lines without a valid normal level."
+  [ "$pl" = "0" ] || { PL_OK=false; log "WARNING: Ignoring PWRLOSS(${LINE_PWRLOSS}) for power-loss detection (startup value=$pl)."; }
+  if $PG_OK && [ "$pg" != "1" ]; then PG_OK=false; log "WARNING: Ignoring PWRGOOD(${LINE_PWRGOOD}) for power-loss detection (startup value=$pg)."; fi
   $PL_OK || $PG_OK || log "WARNING: No power-loss line is being watched; safe shutdown is disabled."
 fi
 
-# Re-arm in this process after a glitch. Re-executing would skip the EXIT trap and
-# leave the supercap holder and a monitor holding lines the new instance needs.
 backoff=0
 last_glitch=-1000
 while true; do
@@ -257,8 +293,12 @@ while true; do
   read -r pl pg < <(read_states)
   if ! is_loss "$pl" "$pg"; then
     start_monitors
-    wait_any_event || true
+    event_status=0
+    wait_any_event || event_status=$?
+    log "Monitor wait ended (status=$event_status; zero usually indicates a GPIO edge, non-zero may indicate a gpiomon/monitor error)."
     stop_monitors
+  else
+    log "Loss level already active before arming (PWRLOSS=$pl, PWRGOOD=$pg); verifying without starting edge monitors."
   fi
 
   if verify_loss; then
@@ -266,16 +306,13 @@ while true; do
     break
   fi
 
-  # Back off if glitches repeat (e.g. a noisy line firing on every re-arm); the level
-  # check above still catches a real loss that starts during the pause. An isolated
-  # glitch re-arms immediately.
   [ $(( SECONDS - last_glitch )) -gt 60 ] && backoff=0
   last_glitch=$SECONDS
   if [ "$backoff" -gt 0 ]; then
-    log "Glitch detected and ignored. Re-arming monitors in ${backoff}s."
+    log "Glitch or unconfirmed monitor event ignored. Re-arming monitors in ${backoff}s."
     sleep "$backoff"
   else
-    log "Glitch detected and ignored. Re-arming monitors."
+    log "Glitch or unconfirmed monitor event ignored. Re-arming monitors."
   fi
   backoff=$(( backoff == 0 ? 1 : backoff * 2 ))
   [ "$backoff" -gt "$GLITCH_BACKOFF_MAX" ] && backoff=$GLITCH_BACKOFF_MAX
