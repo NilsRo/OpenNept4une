@@ -258,8 +258,7 @@ stop_monitors() {
   MON_PIDS=()
 }
 
-# A line that was not in its normal state at startup is ignored, so a board that idles
-# that way (or a line that cannot be read) is never taken as a power cut.
+# A line that was not in its normal state at startup is treated as a configuration/error state.
 PL_OK=true
 PG_OK=$WATCH_PWRGOOD
 is_loss() { { $PL_OK && [ "$1" = "1" ]; } || { $PG_OK && [ "$2" = "0" ]; }; }
@@ -305,14 +304,13 @@ log "Initial states — chip=$CHIP PWRLOSS(line $LINE_PWRLOSS)=$pl, PWRGOOD(line
 
 $PG_OK || log "PWRGOOD(${LINE_PWRGOOD}) not watched (WATCH_PWRGOOD=false); using PWRLOSS(${LINE_PWRLOSS}) only."
 
-if [ "$pl" = "0" ] && { ! $PG_OK || [ "$pg" = "1" ]; }; then
-  log "Pins in expected stable state. Starting monitors."
-else
-  log "WARNING: Unexpected initial state (PWRLOSS=${pl}, PWRGOOD=${pg}); checking GPIO configuration and disabling only lines without a valid normal level."
-  [ "$pl" = "0" ] || { PL_OK=false; log "WARNING: Ignoring PWRLOSS(${LINE_PWRLOSS}) for power-loss detection (startup value=$pl)."; }
-  if $PG_OK && [ "$pg" != "1" ]; then PG_OK=false; log "WARNING: Ignoring PWRGOOD(${LINE_PWRGOOD}) for power-loss detection (startup value=$pg)."; fi
-  $PL_OK || $PG_OK || log "WARNING: No power-loss line is being watched; safe shutdown is disabled."
+if [ "$pl" != "0" ]; then
+  die "Unexpected initial PWRLOSS state on GPIO ${LINE_PWRLOSS}: expected 0 (normal), got '$pl'; refusing to start/restart monitors. Check GPIO configuration and wiring."
 fi
+if $PG_OK && [ "$pg" != "1" ]; then
+  die "Unexpected initial PWRGOOD state on GPIO ${LINE_PWRGOOD}: expected 1 (normal), got '$pg'; refusing to start/restart monitors. Check GPIO configuration and wiring."
+fi
+log "Pins in expected stable state. Starting monitors."
 
 backoff=0
 last_glitch=-1000
